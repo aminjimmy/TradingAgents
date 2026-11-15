@@ -1,0 +1,143 @@
+// This Pine Script code is released for personal use. Not financial advice.
+// Claude Gold RSI2 - strategy version (backtest in TradingView's Strategy Tester)
+// Use on: OANDA:XAUUSD (or any XAUUSD feed), 1-hour chart.
+//
+// Rules (same as the backtested v1.15 preset):
+//   Long : close > EMA200 and RSI(2) < 10   | Short: close < EMA200 and RSI(2) > 90
+//   Daily trend: previous completed day's close vs daily EMA50 must agree with the trade
+//   Dollar filter: dollar index 20-day change falling for longs / rising for shorts (DXY, or EURUSD inverted)
+//   Optional real-yield filter: US 10y TIPS yield (FRED:DFII10) 20-day change falling for longs / rising for shorts
+//   Stop $10, target $30 from the fill price, exit when an H1 close crosses back over EMA5,
+//   close after 24 bars, flat on Friday from 14:00 New York (21:00 broker-server time)
+//   Size: risk % of equity / stop (or a fixed quantity). Costs approximated as commission per unit.
+// All higher-timeframe data uses the previous COMPLETED day ([1] + lookahead_on), so signals do not repaint.
+
+//@version=6
+strategy("Claude Gold RSI2 [strategy]", shorttitle = "ClaudeGold", overlay = true,
+     initial_capital = 100, currency = currency.USD, pyramiding = 0,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.12,
+     calc_on_order_fills = false, process_orders_on_close = false, margin_long = 1, margin_short = 1)
+
+// ---------------- inputs
+grpE = "Entry"
+rsiLen     = input.int(2, "RSI length", minval = 1, group = grpE)
+rsiLevel   = input.float(10, "RSI level (buy below / sell above 100-x)", minval = 1, maxval = 49, group = grpE)
+trendLen   = input.int(200, "Trend EMA (H1)", minval = 10, group = grpE)
+exitLen    = input.int(5, "Exit EMA (H1)", minval = 2, group = grpE)
+
+grpF = "Filters"
+useDaily   = input.bool(true, "Daily trend filter", group = grpF)
+dailyLen   = input.int(50, "Daily EMA length", minval = 5, group = grpF)
+useUsd     = input.bool(true, "Dollar filter", group = grpF)
+usdSym     = input.symbol("TVC:DXY", "Dollar symbol (TVC:DXY, or OANDA:EURUSD with 'inverted' ticked)", group = grpF)
+usdInvert  = input.bool(false, "Dollar symbol is inverted (EURUSD)", group = grpF)
+usdDays    = input.int(20, "Dollar lookback (days)", minval = 5, group = grpF)
+useRy      = input.bool(false, "Real-yield filter (FRED:DFII10)", group = grpF)
+rySym      = input.symbol("FRED:DFII10", "Real-yield symbol", group = grpF)
+
+grpR = "Risk & exits"
+sizeMode   = input.string("Risk % of equity", "Position size", options = ["Risk % of equity", "Fixed quantity"], group = grpR)
+riskPct    = input.float(5.0, "Risk per trade (%)", minval = 0.1, maxval = 20, step = 0.5, group = grpR)
+fixedQty   = input.float(1.0, "Fixed quantity (oz; 1 oz = 0.01 MT5 lot)", minval = 0.001, group = grpR)
+qtyStep    = input.float(0.01, "Quantity step (oz)", minval = 0.001, group = grpR)
+stopUsd    = input.float(10.0, "Stop loss ($ per oz)", minval = 0.5, group = grpR)
+targetUsd  = input.float(30.0, "Take profit ($ per oz)", minval = 0.5, group = grpR)
+maxBars    = input.int(24, "Close after N bars (0 = off)", minval = 0, group = grpR)
+fridayExit = input.bool(true, "Flat on Friday from 14:00 New York", group = grpR)
+
+grpD = "Display"
+showTable  = input.bool(true, "Show status table", group = grpD)
+
+// ---------------- indicators (H1)
+r2      = ta.rsi(close, rsiLen)
+emaT    = ta.ema(close, trendLen)
+emaX    = ta.ema(close, exitLen)
+
+// previous completed day, no repaint
+[dClose, dEma] = request.security(syminfo.tickerid, "D", [close[1], ta.ema(close, dailyLen)[1]], lookahead = barmerge.lookahead_on)
+usdChg  = request.security(usdSym, "D", close[1] / close[1 + usdDays] - 1, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+ryChg   = request.security(rySym, "D", close[1] - close[1 + usdDays], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+
+dollarDown = usdInvert ? usdChg > 0 : usdChg < 0      // dollar weakening = tailwind for gold longs
+dollarUp   = usdInvert ? usdChg < 0 : usdChg > 0
+
+dailyUp   = dClose > dEma
+dailyDown = dClose < dEma
+
+okLongD  = not useDaily or dailyUp
+okShortD = not useDaily or dailyDown
+okLongU  = not useUsd or (not na(usdChg) and dollarDown)
+okShortU = not useUsd or (not na(usdChg) and dollarUp)
+okLongY  = not useRy or (not na(ryChg) and ryChg < 0)
+okShortY = not useRy or (not na(ryChg) and ryChg > 0)
+
+setupLong  = close > emaT and r2 < rsiLevel
+setupShort = close < emaT and r2 > 100 - rsiLevel
+longSig  = setupLong and okLongD and okLongU and okLongY
+shortSig = setupShort and okShortD and okShortU and okShortY
+
+// ---------------- time rules
+nyDow   = dayofweek(time_close, "America/New_York")
+nyHour  = hour(time_close, "America/New_York")
+fridayWindow = fridayExit and nyDow == dayofweek.friday and nyHour >= 14
+
+// ---------------- sizing
+calcQty() =>
+    q = sizeMode == "Fixed quantity" ? fixedQty : strategy.equity * riskPct / 100.0 / stopUsd
+    math.max(qtyStep, math.floor(q / qtyStep) * qtyStep)
+
+slTicks = math.round(stopUsd / syminfo.mintick)
+tpTicks = math.round(targetUsd / syminfo.mintick)
+
+// ---------------- exits for open position (evaluated at bar close, executed next bar open)
+inLong  = strategy.position_size > 0
+inShort = strategy.position_size < 0
+if inLong or inShort
+    entryBar = strategy.opentrades.entry_bar_index(strategy.opentrades - 1)
+    if fridayWindow
+        strategy.close_all(comment = "Friday")
+    else if maxBars > 0 and bar_index - entryBar >= maxBars
+        strategy.close_all(comment = "Time")
+    else if inLong and close > emaX
+        strategy.close("L", comment = "EMA5")
+    else if inShort and close < emaX
+        strategy.close("S", comment = "EMA5")
+
+// ---------------- entries (one position at a time)
+if strategy.position_size == 0 and not fridayWindow
+    if longSig
+        strategy.entry("L", strategy.long, qty = calcQty(), comment = "Buy",
+             alert_message = "BUY XAUUSD | stop $" + str.tostring(stopUsd) + " | target $" + str.tostring(targetUsd))
+        strategy.exit("XL", "L", loss = slTicks, profit = tpTicks, comment_loss = "SL", comment_profit = "TP")
+    else if shortSig
+        strategy.entry("S", strategy.short, qty = calcQty(), comment = "Sell",
+             alert_message = "SELL XAUUSD | stop $" + str.tostring(stopUsd) + " | target $" + str.tostring(targetUsd))
+        strategy.exit("XS", "S", loss = slTicks, profit = tpTicks, comment_loss = "SL", comment_profit = "TP")
+
+// ---------------- plots
+plot(emaT, "EMA200", color = color.new(color.orange, 0), linewidth = 2)
+plot(emaX, "EMA5", color = color.new(color.aqua, 30))
+plotshape(longSig and strategy.position_size == 0, "Buy signal", shape.triangleup, location.belowbar, color.new(color.lime, 0), size = size.small)
+plotshape(shortSig and strategy.position_size == 0, "Sell signal", shape.triangledown, location.abovebar, color.new(color.red, 0), size = size.small)
+
+// ---------------- status table
+var table tb = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 20), border_width = 1)
+fmtOk(b) => b ? "yes" : "no"
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "Claude Gold RSI2", text_color = color.white)
+    table.cell(tb, 1, 0, timeframe.period == "60" ? "1H ok" : "use 1H chart!", text_color = timeframe.period == "60" ? color.lime : color.red)
+    table.cell(tb, 0, 1, "RSI(2)", text_color = color.white)
+    table.cell(tb, 1, 1, str.tostring(r2, "#.0"), text_color = color.white)
+    table.cell(tb, 0, 2, "Above EMA200", text_color = color.white)
+    table.cell(tb, 1, 2, fmtOk(close > emaT), text_color = color.white)
+    table.cell(tb, 0, 3, "Daily trend", text_color = color.white)
+    table.cell(tb, 1, 3, dailyUp ? "up" : "down", text_color = color.white)
+    table.cell(tb, 0, 4, "Dollar " + str.tostring(usdDays) + "d", text_color = color.white)
+    table.cell(tb, 1, 4, na(usdChg) ? "n/a" : (dollarDown ? "falling" : "rising") + " (" + str.tostring((usdInvert ? -usdChg : usdChg) * 100, "#.##") + "%)", text_color = color.white)
+    table.cell(tb, 0, 5, "Real yield " + str.tostring(usdDays) + "d", text_color = color.white)
+    table.cell(tb, 1, 5, not useRy ? "off" : na(ryChg) ? "n/a" : str.tostring(ryChg * 100, "#") + " bp", text_color = color.white)
+    table.cell(tb, 0, 6, "Position", text_color = color.white)
+    table.cell(tb, 1, 6, strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "flat", text_color = color.white)
+    table.cell(tb, 0, 7, "Risk/trade", text_color = color.white)
+    table.cell(tb, 1, 7, sizeMode == "Fixed quantity" ? str.tostring(fixedQty) + " oz" : str.tostring(riskPct) + "%", text_color = color.white)

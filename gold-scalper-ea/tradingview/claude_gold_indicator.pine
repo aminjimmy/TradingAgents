@@ -1,0 +1,108 @@
+// This Pine Script code is released for personal use. Not financial advice.
+// Claude Gold RSI2 - indicator + alerts version (for manual trading / phone alerts)
+// Use on: OANDA:XAUUSD (or any XAUUSD feed), 1-hour chart.
+// Same rules as the strategy version. It tracks a virtual position so it can also tell you when to EXIT.
+// Alerts: create ONE alert on this indicator with condition "Any alert() function call"
+//         (or pick the individual Buy / Sell / Exit conditions).
+
+//@version=6
+indicator("Claude Gold RSI2 [alerts]", shorttitle = "ClaudeGold-A", overlay = true)
+
+grpE = "Entry"
+rsiLen     = input.int(2, "RSI length", minval = 1, group = grpE)
+rsiLevel   = input.float(10, "RSI level (buy below / sell above 100-x)", minval = 1, maxval = 49, group = grpE)
+trendLen   = input.int(200, "Trend EMA (H1)", minval = 10, group = grpE)
+exitLen    = input.int(5, "Exit EMA (H1)", minval = 2, group = grpE)
+
+grpF = "Filters"
+useDaily   = input.bool(true, "Daily trend filter", group = grpF)
+dailyLen   = input.int(50, "Daily EMA length", minval = 5, group = grpF)
+useUsd     = input.bool(true, "Dollar filter", group = grpF)
+usdSym     = input.symbol("TVC:DXY", "Dollar symbol (TVC:DXY, or OANDA:EURUSD with 'inverted' ticked)", group = grpF)
+usdInvert  = input.bool(false, "Dollar symbol is inverted (EURUSD)", group = grpF)
+usdDays    = input.int(20, "Dollar lookback (days)", minval = 5, group = grpF)
+useRy      = input.bool(false, "Real-yield filter (FRED:DFII10)", group = grpF)
+rySym      = input.symbol("FRED:DFII10", "Real-yield symbol", group = grpF)
+
+grpR = "Risk & exits"
+accountUsd = input.float(100, "Account size ($) for the size hint", minval = 1, group = grpR)
+riskPct    = input.float(5.0, "Risk per trade (%)", minval = 0.1, maxval = 20, step = 0.5, group = grpR)
+stopUsd    = input.float(10.0, "Stop loss ($ per oz)", minval = 0.5, group = grpR)
+targetUsd  = input.float(30.0, "Take profit ($ per oz)", minval = 0.5, group = grpR)
+maxBars    = input.int(24, "Close after N bars (0 = off)", minval = 0, group = grpR)
+fridayExit = input.bool(true, "Flat on Friday from 14:00 New York", group = grpR)
+
+// ---------------- signals (identical to the strategy)
+r2   = ta.rsi(close, rsiLen)
+emaT = ta.ema(close, trendLen)
+emaX = ta.ema(close, exitLen)
+[dClose, dEma] = request.security(syminfo.tickerid, "D", [close[1], ta.ema(close, dailyLen)[1]], lookahead = barmerge.lookahead_on)
+usdChg = request.security(usdSym, "D", close[1] / close[1 + usdDays] - 1, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+ryChg  = request.security(rySym, "D", close[1] - close[1 + usdDays], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+
+dollarDown = usdInvert ? usdChg > 0 : usdChg < 0
+dollarUp   = usdInvert ? usdChg < 0 : usdChg > 0
+okLong  = (not useDaily or dClose > dEma) and (not useUsd or (not na(usdChg) and dollarDown)) and (not useRy or (not na(ryChg) and ryChg < 0))
+okShort = (not useDaily or dClose < dEma) and (not useUsd or (not na(usdChg) and dollarUp)) and (not useRy or (not na(ryChg) and ryChg > 0))
+longSig  = close > emaT and r2 < rsiLevel and okLong
+shortSig = close < emaT and r2 > 100 - rsiLevel and okShort
+
+fridayWindow = fridayExit and dayofweek(time_close, "America/New_York") == dayofweek.friday and hour(time_close, "America/New_York") >= 14
+
+// ---------------- virtual position (fills assumed at the close of the signal bar)
+var int   side     = 0
+var float entryPx  = na
+var int   entryBar = na
+bool buyNow  = false
+bool sellNow = false
+string exitWhy = ""
+
+if side != 0
+    hitSL = side > 0 ? low <= entryPx - stopUsd : high >= entryPx + stopUsd
+    hitTP = side > 0 ? high >= entryPx + targetUsd : low <= entryPx - targetUsd
+    if hitSL
+        exitWhy := "stop loss hit"
+    else if hitTP
+        exitWhy := "take profit hit"
+    else if fridayWindow
+        exitWhy := "Friday close"
+    else if maxBars > 0 and bar_index - entryBar >= maxBars
+        exitWhy := "24-bar time exit"
+    else if (side > 0 and close > emaX) or (side < 0 and close < emaX)
+        exitWhy := "EMA5 exit"
+    if exitWhy != ""
+        side := 0
+
+if side == 0 and exitWhy == "" and not fridayWindow
+    if longSig
+        side := 1, entryPx := close, entryBar := bar_index, buyNow := true
+    else if shortSig
+        side := -1, entryPx := close, entryBar := bar_index, sellNow := true
+
+sizeOz = math.floor(accountUsd * riskPct / 100.0 / stopUsd * 1000) / 1000
+sizeLots = sizeOz / 100.0
+
+// ---------------- alerts
+if buyNow
+    alert("Claude Gold: BUY XAUUSD ~" + str.tostring(close, "#.00") + " | SL " + str.tostring(close - stopUsd, "#.00") +
+         " | TP " + str.tostring(close + targetUsd, "#.00") + " | size ~" + str.tostring(sizeLots, "#.###") + " lot (" +
+         str.tostring(riskPct) + "% of $" + str.tostring(accountUsd) + ")", alert.freq_once_per_bar_close)
+if sellNow
+    alert("Claude Gold: SELL XAUUSD ~" + str.tostring(close, "#.00") + " | SL " + str.tostring(close + stopUsd, "#.00") +
+         " | TP " + str.tostring(close - targetUsd, "#.00") + " | size ~" + str.tostring(sizeLots, "#.###") + " lot (" +
+         str.tostring(riskPct) + "% of $" + str.tostring(accountUsd) + ")", alert.freq_once_per_bar_close)
+if exitWhy != "" and exitWhy != "stop loss hit" and exitWhy != "take profit hit"
+    alert("Claude Gold: CLOSE XAUUSD position now (" + exitWhy + ") ~" + str.tostring(close, "#.00"), alert.freq_once_per_bar_close)
+
+alertcondition(buyNow, "Claude Gold BUY", "Claude Gold: BUY XAUUSD (see chart for SL/TP)")
+alertcondition(sellNow, "Claude Gold SELL", "Claude Gold: SELL XAUUSD (see chart for SL/TP)")
+alertcondition(exitWhy == "EMA5 exit" or exitWhy == "24-bar time exit" or exitWhy == "Friday close", "Claude Gold EXIT", "Claude Gold: close the XAUUSD position")
+
+// ---------------- plots
+plot(emaT, "EMA200", color = color.new(color.orange, 0), linewidth = 2)
+plot(emaX, "EMA5", color = color.new(color.aqua, 30))
+plotshape(buyNow, "Buy", shape.labelup, location.belowbar, color.new(color.lime, 0), text = "BUY", textcolor = color.black, size = size.small)
+plotshape(sellNow, "Sell", shape.labeldown, location.abovebar, color.new(color.red, 0), text = "SELL", textcolor = color.white, size = size.small)
+plotshape(exitWhy != "", "Exit", shape.xcross, location.abovebar, color.new(color.yellow, 0), size = size.tiny)
+plot(side != 0 ? entryPx - side * stopUsd : na, "Stop", color = color.new(color.red, 0), style = plot.style_linebr)
+plot(side != 0 ? entryPx + side * targetUsd : na, "Target", color = color.new(color.lime, 0), style = plot.style_linebr)
